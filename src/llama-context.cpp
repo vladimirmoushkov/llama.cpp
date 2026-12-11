@@ -951,6 +951,8 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_INFO("%s: reserve took %.2f ms, sched copies = %d\n",
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
+
+    sched_alloc_worst = true;
 }
 
 void llama_context::synchronize() {
@@ -1084,6 +1086,7 @@ bool llama_context::memory_update(bool optimize) {
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to reserve graph after the memory update\n", __func__);
         }
+        sched_alloc_worst = gf != nullptr;
     }
 
     return true;
@@ -2298,6 +2301,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     sched_reserve();
 
+    // MTP draft steps have another graph topology and replace the worst-case allocation.
+    // Restore it before a prompt catch-up, else each ubatch with a longer cache allocates again and synchronizes the backends.
+    if (has_state_row && !sched_alloc_worst && n_tokens_all >= cparams.n_ubatch && memory) {
+        llama_memory_context_ptr mctx_full = memory->init_full();
+
+        const uint32_t n_seqs   = cparams.n_seq_max;
+        const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+
+        if (mctx_full) {
+            graph_reserve(n_tokens, n_seqs, std::min(n_tokens, cparams.n_outputs_max), mctx_full.get());
+        }
+        // also on failure: try again only after the next new allocation
+        sched_alloc_worst = true;
+    }
+
     bool did_optimize = false;
 
     // handle any pending shifts/copies
@@ -3079,6 +3097,11 @@ ggml_cgraph * llama_context::graph_reserve(
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
 
+    // reserve the MTP prompt catch-up, which reads the state rows from ctx_state_src; the draft steps (one token per sequence) take host rows
+    if (supports_state_row() && ubatch.data && n_tokens > n_seqs) {
+        ubatch.data->embd_state_row.assign(ubatch.n_tokens, 0);
+    }
+
     auto * res = gf_res_reserve.get();
 
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
@@ -3152,12 +3175,14 @@ llm_graph_params llama_context::graph_params(
 }
 
 void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+
+    lctx->sched_alloc_worst = false;
+
     // reallocating after the backend assignments changed is expected, trace only the unexpected ones
     if (backend_ids_changed) {
         return;
     }
-
-    auto * lctx = static_cast<llama_context *>(user_data);
 
     if (graph_size_changed) {
         lctx->n_reallocs_diff++;
